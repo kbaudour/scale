@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Scale</title>
+<style>
+  :root { color-scheme: dark; --bg:#111; --card:#1c1c1e; --fg:#f2f2f2; --dim:#8e8e93; --ok:#30d158; --warn:#ff9f0a; --bad:#ff453a; --accent:#0a84ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:17px -apple-system, system-ui, sans-serif; padding:env(safe-area-inset-top) 16px 32px; }
+  h1 { font-size:22px; margin:20px 0 12px; }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px; }
+  button { width:100%; font:600 19px -apple-system, system-ui; padding:16px; border:0; border-radius:12px; background:var(--accent); color:#fff; }
+  button:disabled { opacity:.4; }
+  button.secondary { background:#2c2c2e; font-size:15px; padding:12px; }
+  #weight { font:700 64px -apple-system, system-ui; text-align:center; margin:4px 0; font-variant-numeric:tabular-nums; }
+  #detail { text-align:center; color:var(--dim); min-height:22px; }
+  #status { text-align:center; font-weight:600; min-height:24px; margin-top:10px; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  input { width:100%; font-size:16px; padding:10px; border-radius:8px; border:1px solid #3a3a3c; background:#000; color:var(--fg); margin:4px 0 10px; }
+  label { font-size:14px; color:var(--dim); }
+  table { width:100%; border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }
+  td { padding:6px 0; border-bottom:1px solid #2c2c2e; }
+  td:not(:first-child) { text-align:right; }
+  details summary { color:var(--dim); font-size:15px; }
+  #log { font:12px ui-monospace, Menlo, monospace; color:var(--dim); white-space:pre-wrap; max-height:200px; overflow:auto; }
+</style>
+</head>
+<body>
+<h1>Scale</h1>
+
+<div class="card">
+  <div id="weight">—</div>
+  <div id="detail">Tap the scale to wake it, then tap Connect.</div>
+  <div id="status"></div>
+</div>
+
+<button id="connect">Connect</button>
+<p></p>
+<input id="note" placeholder="Note (optional), e.g. after run">
+
+<div class="card">
+  <table id="recent"><tbody></tbody></table>
+</div>
+
+<details class="card">
+  <summary>Settings</summary>
+  <p></p>
+  <label>GitHub token (fine-grained, Contents read and write on the data repo only)</label>
+  <input id="token" type="password" autocomplete="off">
+  <label>Data repo</label>
+  <input id="repo" placeholder="kbaudour/body-data">
+  <button class="secondary" id="save-settings">Save settings</button>
+  <p></p>
+  <button class="secondary" id="retry">Upload unsent readings</button>
+  <p></p>
+  <div id="log"></div>
+</details>
+
+<script>
+// QN-series scale protocol, basic flavor (Renpho ES-CS20M, FCC 2A26P-ESCS20M).
+// Frames are [opcode, length, vendor, ..., checksum]; checksum = low byte of the sum.
+
+const SCALE_NAME = 'QN-Scale';
+const CSV_PATH = 'scale/readings.csv';
+const CSV_HEADER = 'time,weight_kg,weight_lb,resistance_1,resistance_2,scale_body_fat_pct,note';
+const UNIT_LB = 0x02;
+const EPOCH_2000 = 946684800;
+
+const FFF0 = 0xfff0, FFE0 = 0xffe0;
+const $ = id => document.getElementById(id);
+
+let device = null, cmdChar = null, timeChar = null, done = false;
+
+function log(msg) {
+  const el = $('log');
+  el.textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + el.textContent;
+}
+
+function status(text, cls = '') {
+  $('status').textContent = text;
+  $('status').className = cls;
+}
+
+const hex = bytes => [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+
+function withChecksum(bytes) {
+  const sum = bytes.reduce((a, b) => a + b, 0) & 0xff;
+  return new Uint8Array([...bytes, sum]);
+}
+
+async function send(bytes, useTimeChar = false) {
+  const ch = useTimeChar && timeChar ? timeChar : cmdChar;
+  if (ch.properties.writeWithoutResponse) await ch.writeValueWithoutResponse(bytes);
+  else await ch.writeValueWithResponse(bytes);
+  log(`TX ${hex(bytes)}`);
+}
+
+function unitReply(vendor) {
+  return withChecksum([0x13, 0x09, vendor, UNIT_LB, 0x10, 0x00, 0x00, 0x00]);
+}
+
+function timeReply(vendor) {
+  const ts = Math.floor(Date.now() / 1000) - EPOCH_2000;
+  return withChecksum([0x20, 0x08, vendor, ts & 0xff, (ts >> 8) & 0xff, (ts >> 16) & 0xff, (ts >>> 24) & 0xff]);
+}
+
+function endReply(vendor) {
+  return withChecksum([0x1f, 0x05, vendor, 0x10]);
+}
+
+async function onFrame(event) {
+  const f = new Uint8Array(event.target.value.buffer);
+  log(`RX ${hex(f)}`);
+  const op = f[0], vendor = f[2];
+
+  if (op === 0x12) return send(unitReply(vendor));
+  if (op === 0x14) return send(timeReply(vendor), true);
+  if (op === 0x21 && f[1] === 0x05) {
+    status('This scale wants a profile (extended flavor). Not supported here.', 'bad');
+    return;
+  }
+  if (op !== 0x10 || f[1] !== 0x0b || done) return;
+
+  // Basic measurement frame: weight BE at 3-4 (/100 kg), status at 5, r1 at 6-7, r2 at 8-9.
+  const kg = ((f[3] << 8) | f[4]) / 100;
+  const state = f[5];
+  $('weight').textContent = (kg * 2.20462).toFixed(1);
+
+  if (state === 0x00) { $('detail').textContent = 'Settling…'; return; }
+  if (state === 0x11) { $('detail').textContent = 'Measuring impedance, stay still…'; return; }
+  if (state !== 0x01) return;
+
+  done = true;
+  const r1 = (f[6] << 8) | f[7];
+  const r2 = (f[8] << 8) | f[9];
+  $('detail').textContent = r1 ? `r1 ${r1} Ω · r2 ${r2} Ω` : 'No impedance (feet not bare or dry?)';
+  try { await send(endReply(vendor)); } catch (e) { log(`end frame: ${e}`); }
+
+  const row = [
+    new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+    kg.toFixed(2), (kg * 2.20462).toFixed(1),
+    r1 || '', r1 ? r2 : '', '',
+    $('note').value.replace(/[,\n]/g, ' ').trim(),
+  ].join(',');
+  queue(row);
+  renderRecent();
+  await upload();
+  setTimeout(() => device?.gatt?.connected && device.gatt.disconnect(), 1500);
+}
+
+async function connect() {
+  done = false;
+  $('connect').disabled = true;
+  $('weight').textContent = '—';
+  $('detail').textContent = 'Pick QN-Scale in the list.';
+  status('');
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: SCALE_NAME }],
+      optionalServices: [FFF0, FFE0],
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      $('connect').disabled = false;
+      if (!done) status('Scale disconnected before a final reading.', 'warn');
+    });
+    $('detail').textContent = 'Connecting…';
+    const server = await device.gatt.connect();
+
+    let svc, notify;
+    try {
+      svc = await server.getPrimaryService(FFF0);
+      notify = await svc.getCharacteristic(0xfff1);
+      cmdChar = await svc.getCharacteristic(0xfff2);
+      timeChar = null;
+    } catch {
+      svc = await server.getPrimaryService(FFE0);
+      notify = await svc.getCharacteristic(0xffe1);
+      cmdChar = await svc.getCharacteristic(0xffe3);
+      timeChar = await svc.getCharacteristic(0xffe4);
+    }
+    notify.addEventListener('characteristicvaluechanged', onFrame);
+    await notify.startNotifications();
+    $('detail').textContent = 'Connected. Step on barefoot and stand still.';
+  } catch (e) {
+    log(`connect: ${e}`);
+    status(String(e.message || e), 'bad');
+    $('connect').disabled = false;
+  }
+}
+
+// Readings queue locally first, then upload, so nothing is lost offline.
+
+const pending = () => JSON.parse(localStorage.getItem('pending') || '[]');
+const history = () => JSON.parse(localStorage.getItem('history') || '[]');
+
+function queue(row) {
+  localStorage.setItem('pending', JSON.stringify([...pending(), row]));
+  localStorage.setItem('history', JSON.stringify([row, ...history()].slice(0, 20)));
+}
+
+function renderRecent() {
+  const body = $('recent').querySelector('tbody');
+  const unsent = new Set(pending());
+  body.innerHTML = history().slice(0, 7).map(r => {
+    const [t, , lb, r1] = r.split(',');
+    const when = new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return `<tr><td>${when}</td><td>${lb} lb</td><td>${r1 ? r1 + ' Ω' : '—'}</td><td>${unsent.has(r) ? '⏳' : '✓'}</td></tr>`;
+  }).join('') || '<tr><td>No readings yet</td></tr>';
+}
+
+const b64 = s => btoa(unescape(encodeURIComponent(s)));
+const unb64 = s => decodeURIComponent(escape(atob(s.replace(/\n/g, ''))));
+
+async function upload() {
+  const rows = pending();
+  if (!rows.length) return;
+  const token = localStorage.getItem('token');
+  const repo = localStorage.getItem('repo');
+  if (!token || !repo) { status('Saved on phone. Add token and repo in Settings to upload.', 'warn'); return; }
+
+  const url = `https://api.github.com/repos/${repo}/contents/${CSV_PATH}`;
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' };
+  try {
+    let sha, text = CSV_HEADER + '\n';
+    const get = await fetch(url, { headers, cache: 'no-store' });
+    if (get.ok) {
+      const j = await get.json();
+      sha = j.sha;
+      text = unb64(j.content);
+    } else if (get.status !== 404) {
+      throw new Error(`read ${get.status}`);
+    }
+    if (!text.endsWith('\n')) text += '\n';
+    text += rows.join('\n') + '\n';
+
+    const put = await fetch(url, {
+      method: 'PUT', headers,
+      body: JSON.stringify({ message: `Scale reading ${rows.at(-1).split(',')[0]}`, content: b64(text), sha }),
+    });
+    if (!put.ok) throw new Error(`write ${put.status}`);
+
+    const left = pending().filter(r => !rows.includes(r));
+    localStorage.setItem('pending', JSON.stringify(left));
+    status('Saved ✓', 'ok');
+  } catch (e) {
+    log(`upload: ${e}`);
+    status('Saved on phone. Upload failed, will retry next time.', 'warn');
+  }
+  renderRecent();
+}
+
+$('connect').onclick = connect;
+$('retry').onclick = upload;
+$('save-settings').onclick = () => {
+  if ($('token').value) localStorage.setItem('token', $('token').value.trim());
+  localStorage.setItem('repo', ($('repo').value || 'kbaudour/body-data').trim());
+  $('token').value = '';
+  status('Settings saved', 'ok');
+  upload();
+};
+$('repo').value = localStorage.getItem('repo') || 'kbaudour/body-data';
+if (!navigator.bluetooth) status('No Web Bluetooth here. Open this page in Bluefy.', 'bad');
+renderRecent();
+upload();
+</script>
+</body>
+</html>
