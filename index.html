@@ -55,6 +55,7 @@
 <div class="card">
   <div id="tape-value">—</div>
   <div id="tape-detail" style="text-align:center;color:var(--dim)">Press Power on the tape, then tap Connect tape.</div>
+  <div id="tape-cue" style="margin-top:12px;font-size:15px"></div>
   <div class="chips" id="sites"></div>
   <button id="tape-connect">Connect tape</button>
 </div>
@@ -298,8 +299,19 @@ const TAPE_SERVICE = '0783b03e-8535-b5a0-7140-a304d2495cb7';
 const TAPE_NOTIFY = '0783b03e-8535-b5a0-7140-a304d2495cb8';
 const TAPE_PATH = 'tape/readings.csv';
 const TAPE_HEADER = 'time,site,cm,in,display_unit,note';
-const SITES = ['neck', 'chest', 'waist', 'hip', 'left_thigh', 'right_thigh', 'left_calf', 'right_calf',
-               'left_biceps', 'right_biceps', 'abdomen'];
+const SITES = ['neck', 'chest', 'left_biceps', 'right_biceps', 'waist', 'abdomen', 'hip',
+               'left_thigh', 'right_thigh', 'left_calf', 'right_calf'];
+const CUES = {
+  neck: "Just below the Adam's apple, tape angled slightly down at the front.",
+  chest: 'Across the nipples, under the armpits, after a normal breath out.',
+  biceps: 'At the peak, flexed hard, elbow at 90°, palm up.',
+  waist: 'Halfway between lowest rib and top of hip bone. Relaxed, after a breath out.',
+  abdomen: 'Straight across the belly button. Relaxed, no sucking in.',
+  hip: 'Widest part of the butt, feet together.',
+  thigh: '15 cm above the top of the kneecap (use the tape to find it). Standing, weight even.',
+  calf: 'Widest part, standing, weight even.',
+};
+const cue = s => CUES[s.replace(/^(left|right)_/, '')];
 const label = site => site.replace('left_', 'L ').replace('right_', 'R ').replace(/^./, c => c.toUpperCase());
 
 let site = SITES[0], lastFlag = 'P';
@@ -313,6 +325,7 @@ function renderSites() {
     const cls = ['chip', s === site ? 'current' : '', v ? 'done' : ''].join(' ');
     return `<button class="${cls}" data-site="${s}">${label(s)}${v ? `<small>${v.in.toFixed(2)}"</small>` : ''}</button>`;
   }).join('');
+  $('tape-cue').textContent = `${label(site)}: ${cue(site)}`;
   $('sites').querySelectorAll('button').forEach(b => b.onclick = () => { site = b.dataset.site; renderSites(); });
 }
 
