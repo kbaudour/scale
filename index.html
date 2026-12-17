@@ -67,7 +67,9 @@ const CSV_HEADER = 'time,weight_kg,weight_lb,resistance_1,resistance_2,scale_bod
 const UNIT_LB = 0x02;
 const EPOCH_2000 = 946684800;
 
-const FFF0 = 0xfff0, FFE0 = 0xffe0;
+// Full 128-bit UUIDs: Bluefy rejects some short forms.
+const uuid = short => `0000${short}-0000-1000-8000-00805f9b34fb`;
+const FFF0 = uuid('fff0'), FFE0 = uuid('ffe0');
 const $ = id => document.getElementById(id);
 
 let device = null, cmdChar = null, timeChar = null, done = false;
@@ -81,6 +83,9 @@ function status(text, cls = '') {
   $('status').textContent = text;
   $('status').className = cls;
 }
+
+const describe = e => [e?.name, e?.message, e?.code, typeof e === 'object' ? JSON.stringify(e) : String(e)]
+  .filter(x => x !== undefined && x !== '' && x !== '{}').join(' | ');
 
 const hex = bytes => [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
 
@@ -156,10 +161,18 @@ async function connect() {
   $('detail').textContent = 'Pick QN-Scale in the list.';
   status('');
   try {
-    device = await navigator.bluetooth.requestDevice({
-      filters: [{ name: SCALE_NAME }],
-      optionalServices: [FFF0, FFE0],
-    });
+    try {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ name: SCALE_NAME }],
+        optionalServices: [FFF0, FFE0],
+      });
+    } catch (e) {
+      log(`filtered picker failed: ${describe(e)}; showing all devices`);
+      device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [FFF0, FFE0],
+      });
+    }
     device.addEventListener('gattserverdisconnected', () => {
       $('connect').disabled = false;
       if (!done) status('Scale disconnected before a final reading.', 'warn');
@@ -170,21 +183,21 @@ async function connect() {
     let svc, notify;
     try {
       svc = await server.getPrimaryService(FFF0);
-      notify = await svc.getCharacteristic(0xfff1);
-      cmdChar = await svc.getCharacteristic(0xfff2);
+      notify = await svc.getCharacteristic(uuid('fff1'));
+      cmdChar = await svc.getCharacteristic(uuid('fff2'));
       timeChar = null;
     } catch {
       svc = await server.getPrimaryService(FFE0);
-      notify = await svc.getCharacteristic(0xffe1);
-      cmdChar = await svc.getCharacteristic(0xffe3);
-      timeChar = await svc.getCharacteristic(0xffe4);
+      notify = await svc.getCharacteristic(uuid('ffe1'));
+      cmdChar = await svc.getCharacteristic(uuid('ffe3'));
+      timeChar = await svc.getCharacteristic(uuid('ffe4'));
     }
     notify.addEventListener('characteristicvaluechanged', onFrame);
     await notify.startNotifications();
     $('detail').textContent = 'Connected. Step on barefoot and stand still.';
   } catch (e) {
-    log(`connect: ${e}`);
-    status(String(e.message || e), 'bad');
+    log(`connect: ${describe(e)}`);
+    status(`Connect failed: ${describe(e)}`, 'bad');
     $('connect').disabled = false;
   }
 }
