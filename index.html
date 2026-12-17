@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Scale</title>
+<title>Body</title>
 <style>
   :root { color-scheme: dark; --bg:#111; --card:#1c1c1e; --fg:#f2f2f2; --dim:#8e8e93; --ok:#30d158; --warn:#ff9f0a; --bad:#ff453a; --accent:#0a84ff; }
   * { box-sizing: border-box; }
@@ -23,6 +23,14 @@
   td { padding:6px 0; border-bottom:1px solid #2c2c2e; }
   td:not(:first-child) { text-align:right; }
   details summary { color:var(--dim); font-size:15px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+  .chip { width:auto; font:500 15px -apple-system, system-ui; padding:8px 12px; border-radius:18px; background:#2c2c2e; color:var(--fg); }
+  .chip.current { background:var(--accent); }
+  .chip.done { box-shadow:inset 0 0 0 2px var(--ok); }
+  .chip small { color:var(--dim); margin-left:6px; }
+  .chip.current small { color:#fff; }
+  #tape-value { font:700 44px -apple-system, system-ui; text-align:center; font-variant-numeric:tabular-nums; }
+  h2 { font-size:19px; margin:24px 0 10px; }
   #log { font:12px ui-monospace, Menlo, monospace; color:var(--dim); white-space:pre-wrap; max-height:200px; overflow:auto; }
 </style>
 </head>
@@ -41,6 +49,14 @@
 
 <div class="card">
   <table id="recent"><tbody></tbody></table>
+</div>
+
+<h2>Tape</h2>
+<div class="card">
+  <div id="tape-value">—</div>
+  <div id="tape-detail" style="text-align:center;color:var(--dim)">Press Power on the tape, then tap Connect tape.</div>
+  <div class="chips" id="sites"></div>
+  <button id="tape-connect">Connect tape</button>
 </div>
 
 <details class="card">
@@ -225,17 +241,18 @@ function renderRecent() {
 const b64 = s => btoa(unescape(encodeURIComponent(s)));
 const unb64 = s => decodeURIComponent(escape(atob(s.replace(/\n/g, ''))));
 
-async function upload() {
-  const rows = pending();
-  if (!rows.length) return;
-  const token = localStorage.getItem('token');
-  const repo = localStorage.getItem('repo');
-  if (!token || !repo) { status('Saved on phone. Add token and repo in Settings to upload.', 'warn'); return; }
+let uploading = Promise.resolve();
 
-  const url = `https://api.github.com/repos/${repo}/contents/${CSV_PATH}`;
-  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' };
-  try {
-    let sha, text = CSV_HEADER + '\n';
+// Appends rows to a CSV in the data repo. Serialized so two writes never race on the file's sha.
+function appendRows(path, header, rows, label) {
+  uploading = uploading.then(async () => {
+    const token = localStorage.getItem('token');
+    const repo = localStorage.getItem('repo');
+    if (!token || !repo) throw new Error('no token or repo in Settings');
+
+    const url = `https://api.github.com/repos/${repo}/contents/${path}`;
+    const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' };
+    let sha, text = header + '\n';
     const get = await fetch(url, { headers, cache: 'no-store' });
     if (get.ok) {
       const j = await get.json();
@@ -249,21 +266,120 @@ async function upload() {
 
     const put = await fetch(url, {
       method: 'PUT', headers,
-      body: JSON.stringify({ message: `Scale reading ${rows.at(-1).split(',')[0]}`, content: b64(text), sha }),
+      body: JSON.stringify({ message: `${label} ${rows.at(-1).split(',')[0]}`, content: b64(text), sha }),
     });
     if (!put.ok) throw new Error(`write ${put.status}`);
+  });
+  const result = uploading;
+  uploading = uploading.catch(() => {});
+  return result;
+}
 
-    const left = pending().filter(r => !rows.includes(r));
-    localStorage.setItem('pending', JSON.stringify(left));
-    status('Saved ✓', 'ok');
-  } catch (e) {
-    log(`upload: ${e}`);
-    status('Saved on phone. Upload failed, will retry next time.', 'warn');
+async function upload() {
+  const rows = pending();
+  if (rows.length) {
+    try {
+      await appendRows(CSV_PATH, CSV_HEADER, rows, 'Scale reading');
+      localStorage.setItem('pending', JSON.stringify(pending().filter(r => !rows.includes(r))));
+      status('Saved ✓', 'ok');
+    } catch (e) {
+      log(`upload: ${e}`);
+      status('Saved on phone. Upload failed, will retry next time.', 'warn');
+    }
+    renderRecent();
   }
-  renderRecent();
+  await uploadTape();
+}
+
+// Tape: Renpho R-MTX01 (Welland ER308UWB). No handshake; it streams ASCII frames on connect.
+// Frame "*LLLLL;00000;0000FU\n": L = length in 0.1 mm, F = P (live) or S (Confirm pressed), U = M or I display unit.
+
+const TAPE_SERVICE = '0783b03e-8535-b5a0-7140-a304d2495cb7';
+const TAPE_NOTIFY = '0783b03e-8535-b5a0-7140-a304d2495cb8';
+const TAPE_PATH = 'tape/readings.csv';
+const TAPE_HEADER = 'time,site,cm,in,display_unit,note';
+const SITES = ['neck', 'chest', 'waist', 'hip', 'left_thigh', 'right_thigh', 'left_calf', 'right_calf',
+               'left_biceps', 'right_biceps', 'abdomen'];
+const label = site => site.replace('left_', 'L ').replace('right_', 'R ').replace(/^./, c => c.toUpperCase());
+
+let site = SITES[0], lastFlag = 'P';
+const session = {};
+
+const tapePending = () => JSON.parse(localStorage.getItem('tapePending') || '[]');
+
+function renderSites() {
+  $('sites').innerHTML = SITES.map(s => {
+    const v = session[s];
+    const cls = ['chip', s === site ? 'current' : '', v ? 'done' : ''].join(' ');
+    return `<button class="${cls}" data-site="${s}">${label(s)}${v ? `<small>${v.in.toFixed(2)}"</small>` : ''}</button>`;
+  }).join('');
+  $('sites').querySelectorAll('button').forEach(b => b.onclick = () => { site = b.dataset.site; renderSites(); });
+}
+
+function onTapeFrame(event) {
+  const text = new TextDecoder().decode(event.target.value).trim();
+  const m = /^\*(\d{5});\d{5};\d{4}([PS])([MI])/.exec(text);
+  if (!m) { log(`tape ? ${text}`); return; }
+  const cm = Number(m[1]) / 100, flag = m[2], unit = m[3];
+  const inches = cm / 2.54;
+  $('tape-value').textContent = unit === 'I' ? `${inches.toFixed(2)} in` : `${cm.toFixed(1)} cm`;
+
+  // Confirm repeats the S frame about ten times; keep the first.
+  const isNewSave = flag === 'S' && lastFlag !== 'S';
+  lastFlag = flag;
+  if (!isNewSave) return;
+
+  session[site] = { cm, in: inches };
+  const row = [new Date().toISOString().replace(/\.\d+Z$/, 'Z'), site, cm.toFixed(2), inches.toFixed(2),
+               unit === 'I' ? 'in' : 'cm', $('note').value.replace(/[,\n]/g, ' ').trim()].join(',');
+  localStorage.setItem('tapePending', JSON.stringify([...tapePending(), row]));
+  $('tape-detail').textContent = `Saved ${label(site)}`;
+
+  const next = SITES.find(s => !session[s]);
+  if (next) site = next;
+  renderSites();
+  uploadTape();
+}
+
+async function uploadTape() {
+  const rows = tapePending();
+  if (!rows.length) return;
+  try {
+    await appendRows(TAPE_PATH, TAPE_HEADER, rows, 'Tape');
+    localStorage.setItem('tapePending', JSON.stringify(tapePending().filter(r => !rows.includes(r))));
+    $('tape-detail').textContent += ' ✓';
+  } catch (e) {
+    log(`tape upload: ${e}`);
+    $('tape-detail').textContent = 'Saved on phone. Upload failed, will retry.';
+  }
+}
+
+async function connectTape() {
+  $('tape-connect').disabled = true;
+  $('tape-detail').textContent = 'Pick R-MTX01 in the list.';
+  try {
+    const tape = await navigator.bluetooth.requestDevice({
+      filters: [{ name: 'R-MTX01' }],
+      optionalServices: [TAPE_SERVICE],
+    });
+    tape.addEventListener('gattserverdisconnected', () => {
+      $('tape-connect').disabled = false;
+      $('tape-detail').textContent = 'Tape disconnected. Press Power and reconnect to continue.';
+    });
+    const server = await tape.gatt.connect();
+    const ch = await (await server.getPrimaryService(TAPE_SERVICE)).getCharacteristic(TAPE_NOTIFY);
+    ch.addEventListener('characteristicvaluechanged', onTapeFrame);
+    await ch.startNotifications();
+    $('tape-detail').textContent = 'Connected. Measure the highlighted site and press Confirm.';
+  } catch (e) {
+    log(`tape connect: ${describe(e)}`);
+    $('tape-detail').textContent = `Connect failed: ${describe(e)}`;
+    $('tape-connect').disabled = false;
+  }
 }
 
 $('connect').onclick = connect;
+$('tape-connect').onclick = connectTape;
 $('retry').onclick = upload;
 $('save-settings').onclick = () => {
   if ($('token').value) localStorage.setItem('token', $('token').value.trim());
@@ -275,6 +391,7 @@ $('save-settings').onclick = () => {
 $('repo').value = localStorage.getItem('repo') || 'kbaudour/body-data';
 if (!navigator.bluetooth) status('No Web Bluetooth here. Open this page in Bluefy.', 'bad');
 renderRecent();
+renderSites();
 upload();
 </script>
 </body>
